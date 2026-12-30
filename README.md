@@ -1,58 +1,104 @@
-# fastapi-mcp-guard · FastAPI → MCP 暴露风险扫描器
-
-把 FastAPI 应用一键转成 MCP 工具很方便，但默认把所有路由都暴露给 Agent、无鉴权，等于把删除、退款、管理接口递到模型手里。本工具静态扫描你的 FastAPI 源码，给每个路由打 MCP 暴露风险分，生成报告和默认拒绝的白名单配置。
-
-## 用法
-
-```bash
-python3 mcp_guard.py 你的app目录 --out report/
-python3 mcp_guard.py 你的app目录 --fail-on HIGH   # CI 里有高危就失败
-```
-
-零依赖，Python 3.10+。只读扫描，不修改源码，不联网。
-
-## 样例结果（sample/app.py，6 个路由）
-
-- CRITICAL 2：`DELETE /admin/users/{user_id}`、`POST /payments/refund` —— 禁止暴露
-- MEDIUM 1：`POST /orders` —— 鉴权+白名单后才暴露
-- LOW 3：健康检查、商品列表、带 Depends 的管理统计
-
-完整报告见 `sample_output/mcp-risk-report.md`，白名单见 `sample_output/mcp-whitelist.json`。
-
-## 评分规则
-
-方法基础分（DELETE 8 / PUT·PATCH 6 / POST 4 / GET 1）+ 危险词（delete/admin/payment/secret/shell 等）− 鉴权依赖提示。≥12 CRITICAL，≥8 HIGH，≥4 MEDIUM。
-
-## 诚实边界
-
-静态启发式扫描：动态注册的路由、include_router 的前缀拼接、运行时中间件鉴权都看不到；Depends 可能是分页而非鉴权。不能替代人工审查与渗透测试。上线前务必用无 token 请求复测 MCP 入口。
-
----
-
 # fastapi-mcp-guard · MCP Exposure Risk Scanner for FastAPI
 
-Turning a FastAPI app into MCP tools in one step is convenient, but by default every route is exposed to the agent with no authentication — handing delete, refund, and admin endpoints straight to the model. This tool statically scans your FastAPI source, scores each route's MCP exposure risk, and generates a report plus a default-deny allowlist config.
+English | [简体中文](README.zh-CN.md)
 
-## Usage
+**Before you turn a FastAPI app into MCP tools in one step, scan it first: score every route's exposure risk and get a report plus a default-deny allowlist — so you know what an agent may call and what it must never touch. Built for backend teams wiring internal APIs to AI agents.**
 
-```bash
-python3 mcp_guard.py path/to/your/app --out report/
-python3 mcp_guard.py path/to/your/app --fail-on HIGH   # fail CI when high-risk routes exist
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue) ![Zero dependencies](https://img.shields.io/badge/dependencies-0-green) ![Read-only](https://img.shields.io/badge/scan-read--only-lightgrey) ![Tests](https://img.shields.io/badge/tests-4%20passed-brightgreen)
+
+![Overview](docs/overview.png)
+
+## What it does
+
+One-step converters expose **every** route to the agent by default, often with no authentication — handing delete, refund, and admin endpoints straight to the model. This tool is the pre-flight check:
+
+- **Statically scans** route decorators in your FastAPI source (AST parsing). Read-only, never modifies source, no network, zero dependencies.
+- **Scores each route**: method base score + dangerous keywords in path/handler name − auth-dependency (`Depends`) hint, graded CRITICAL / HIGH / MEDIUM / LOW.
+- **Produces two artifacts**: a Markdown risk report (per-route score, auth hint, recommendation, plus a remediation checklist) and a default-deny (`default: deny`) allowlist JSON you can apply to your MCP layer.
+- **CI-ready**: with `--fail-on HIGH`, the process exits non-zero when HIGH-or-worse routes exist, blocking dangerous exposure from merging.
+
+> **Scenario**: you are about to convert your order system's FastAPI app into MCP tools so an agent can look up orders. You scan first, and the report flags `POST /payments/refund` (21 pts, CRITICAL) and `DELETE /admin/users/{user_id}` (23 pts, CRITICAL), neither with an auth hint — a one-step conversion would let the agent (or a prompt injection) issue refunds and delete users. So you allowlist only the LOW read-only endpoints (health check, product list) and deny everything else by default.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["FastAPI source<br/>file or directory"] --> B["Static scan<br/>AST route decorators"]
+    B --> C["Risk scoring<br/>method + keywords − auth hint"]
+    C --> D["Grading<br/>CRITICAL / HIGH / MEDIUM / LOW"]
+    D --> E["mcp-risk-report.md<br/>report + checklist"]
+    D --> F["mcp-whitelist.json<br/>default: deny allowlist"]
 ```
 
-Zero dependencies, Python 3.10+. Read-only scan; never modifies source; no network access.
+## Real sample output
 
-## Sample result (sample/app.py, 6 routes)
+Running it on the bundled `sample/app.py` (6 routes) produces `sample_output/mcp-risk-report.md`; excerpt (report text is in Chinese):
 
-- CRITICAL ×2: `DELETE /admin/users/{user_id}`, `POST /payments/refund` — do not expose
-- MEDIUM ×1: `POST /orders` — expose only with auth + allowlist
-- LOW ×3: health check, product list, admin stats behind Depends
+```markdown
+共扫描到 6 个路由：CRITICAL 2 / HIGH 0 / MEDIUM 1 / LOW 3
 
-Full report: `sample_output/mcp-risk-report.md`; allowlist: `sample_output/mcp-whitelist.json`.
+| CRITICAL | 23 | DELETE | `/admin/users/{user_id}` | delete_user | 无 | 禁止暴露到 MCP |
+| CRITICAL | 21 | POST | `/payments/refund` | refund_payment | 无 | 禁止暴露到 MCP |
+| MEDIUM | 4 | POST | `/orders` | create_order | 无 | 仅在鉴权+白名单后暴露 |
+| LOW | 2 | GET | `/admin/stats` | admin_stats | 有 | 可暴露，仍建议只读白名单 |
+| LOW | 1 | GET | `/health` | health | 无 | 可暴露，仍建议只读白名单 |
+| LOW | 1 | GET | `/products` | list_products | 无 | 可暴露，仍建议只读白名单 |
+```
+
+In short: 2 CRITICAL (do not expose), 1 MEDIUM (auth + allowlist only), 3 LOW (exposable, read-only allowlist still advised). The companion `sample_output/mcp-whitelist.json` sets `"default": "deny"`, `"require_auth": true`, puts the three LOW GET routes in `allow_readonly`, and the two CRITICAL routes in `explicit_deny`.
+
+## Quick start
+
+Zero dependencies, Python 3.10+. Clone and run:
+
+```bash
+# Scan the bundled sample; write report + allowlist to report/
+python3 mcp_guard.py sample --out report/
+
+# Scan your own app (file or directory; without --out the report prints to stdout)
+python3 mcp_guard.py path/to/your/app --out report/
+
+# CI gate: fail (non-zero exit) if HIGH-or-worse routes exist
+python3 mcp_guard.py path/to/your/app --fail-on HIGH
+```
 
 ## Scoring rules
 
-Method base score (DELETE 8 / PUT·PATCH 6 / POST 4 / GET 1) + dangerous keywords (delete/admin/payment/secret/shell, etc.) − auth-dependency hints. ≥12 CRITICAL, ≥8 HIGH, ≥4 MEDIUM.
+| Factor | Rule |
+|---|---|
+| Method base score | DELETE 8 / PUT·PATCH 6 / POST 4 / GET·HEAD·OPTIONS 1 |
+| Dangerous keywords (path + handler name) | `shell`/`exec` +8, `command` +7, `delete`/`refund`/`payment`/`secret`/`password` etc. +6, `admin`/`token`/`permission` +5, `upload`/`config`/`role` +4, `user(s)` +2 (full table: `DANGER_WORDS` in `mcp_guard.py`) |
+| Auth hint | `Depends(...)` in the decorator or signature: −4 (floor 0) |
+| Grades | ≥12 CRITICAL / ≥8 HIGH / ≥4 MEDIUM / <4 LOW |
+
+## Outputs
+
+| Artifact | Contents | How to use it |
+|---|---|---|
+| `mcp-risk-report.md` | Route counts by grade, per-route score/auth-hint/recommendation table, 5-item remediation checklist | Manual review; decide exposure route by route |
+| `mcp-whitelist.json` | `default: deny`, `require_auth: true`, LOW read-only routes in `allow_readonly`, HIGH/CRITICAL in `explicit_deny` | Apply to your MCP layer; add MEDIUM routes only after individual review, never wildcard-allow writes |
+| Exit code | Non-zero when `--fail-on CRITICAL/HIGH/MEDIUM` matches | CI gate |
+
+## Project layout
+
+```
+fastapi-mcp-guard/
+├── mcp_guard.py            # the scanner (single file, zero dependencies)
+├── sample/app.py           # sample app (6 routes)
+├── sample_output/
+│   ├── mcp-risk-report.md  # sample report
+│   └── mcp-whitelist.json  # sample allowlist
+├── docs/overview.png       # overview image above
+└── tests/test_mcp_guard.py # 4 tests
+```
+
+## Tests
+
+4 tests cover route discovery, dangerous-route grading, allowlist denial, and report counts. All pass:
+
+```bash
+python3 -m pytest tests -q   # 4 passed
+```
 
 ## Honest limitations
 
