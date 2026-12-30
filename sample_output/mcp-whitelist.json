@@ -1,0 +1,16 @@
+{
+  "mcp": {
+    "default": "deny",
+    "require_auth": true,
+    "allow_readonly": [
+      "GET /admin/stats",
+      "GET /health",
+      "GET /products"
+    ],
+    "explicit_deny": [
+      "DELETE /admin/users/{user_id}",
+      "POST /payments/refund"
+    ],
+    "note": "MEDIUM 端点逐个人工确认后再加入 allow；不要用通配符放行写操作。"
+  }
+}
